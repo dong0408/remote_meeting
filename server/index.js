@@ -14,7 +14,6 @@ const certPath = path.join(__dirname, '../certs/cert.pem');
 
 let server;
 
-// Verify certs exist, fall back to http if not (though plan requires https)
 if (fs.existsSync(keyPath) && fs.existsSync(certPath)) {
   const options = {
     key: fs.readFileSync(keyPath),
@@ -23,7 +22,7 @@ if (fs.existsSync(keyPath) && fs.existsSync(certPath)) {
   server = https.createServer(options, app);
   console.log("Starting in HTTPS mode");
 } else {
-  console.warn("Certificates not found, falling back to HTTP. Some features (WebRTC on LAN) will not work.");
+  console.warn("Certificates not found, falling back to HTTP.");
   const http = require('http');
   server = http.createServer(app);
 }
@@ -35,35 +34,65 @@ const io = new Server(server, {
   }
 });
 
+// Map: socketId -> roomId
+const socketToRoom = {};
+// Map: roomId -> [socketId, socketId, ...]
+const users = {};
+
 io.on('connection', (socket) => {
   console.log('User connected:', socket.id);
 
-  socket.emit('me', socket.id);
+  socket.on("join-room", (roomId) => {
+    if (socketToRoom[socket.id]) return; // Already joined
+
+    if (users[roomId]) {
+      const length = users[roomId].length;
+      if (length === 4) {
+        socket.emit("room-full");
+        return;
+      }
+      users[roomId].push(socket.id);
+    } else {
+      users[roomId] = [socket.id];
+    }
+
+    socketToRoom[socket.id] = roomId;
+    const usersInThisRoom = users[roomId].filter(id => id !== socket.id);
+
+    socket.emit("all-users", usersInThisRoom);
+  });
+
+  socket.on("sending-signal", (payload) => {
+    console.log(`[Signal] ${socket.id} sending offer to ${payload.userToSignal}`);
+    io.to(payload.userToSignal).emit('user-joined', { signal: payload.signal, callerID: payload.callerID });
+  });
+
+  socket.on("returning-signal", (payload) => {
+    console.log(`[Signal] ${socket.id} sending answer to ${payload.callerID}`);
+    io.to(payload.callerID).emit('receiving-returned-signal', { signal: payload.signal, id: socket.id });
+  });
+
+  socket.on("ice-candidate", (payload) => {
+    console.log(`[ICE] ${socket.id} sending candidate to ${payload.target}`);
+    io.to(payload.target).emit('ice-candidate', { candidate: payload.candidate, from: payload.from });
+  });
 
   socket.on('disconnect', () => {
-    socket.broadcast.emit("callEnded");
+    const roomId = socketToRoom[socket.id];
+    let room = users[roomId];
+    if (room) {
+      room = room.filter(id => id !== socket.id);
+      users[roomId] = room;
+      // Notify others to remove this peer
+      room.forEach(socketId => {
+        io.to(socketId).emit('user-left', socket.id);
+      });
+    }
+    delete socketToRoom[socket.id];
     console.log('User disconnected:', socket.id);
   });
 
-  // Explicit hangup event
-  socket.on("endCall", (data) => {
-    // Notify the other peer
-    if (data && data.to) {
-      io.to(data.to).emit("callEnded");
-    }
-  });
-
-  socket.on("callUser", (data) => {
-    io.to(data.userToCall).emit("callUser", { signal: data.signalData, from: data.from, name: data.name });
-  });
-
-  socket.on("answerCall", (data) => {
-    io.to(data.to).emit("callAccepted", data.signal);
-  });
-
-  socket.on("ice-candidate", (data) => {
-    io.to(data.to).emit("ice-candidate", data.candidate);
-  })
+  // Keep legacy for compatibility checks if needed, but primarily relying on mesh above
 });
 
 const PORT = process.env.PORT || 3001;
